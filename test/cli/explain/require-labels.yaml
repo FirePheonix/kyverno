@@ -1,0 +1,17 @@
+apiVersion: policies.kyverno.io/v1beta1
+kind: ValidatingPolicy
+metadata:
+  name: require-labels
+spec:
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  variables:
+    - name: hasTeam
+      expression: "has(object.metadata.labels) && has(object.metadata.labels.team)"
+  validations:
+    - expression: "variables.hasTeam == true"
+      message: "every pod must carry a team label"
