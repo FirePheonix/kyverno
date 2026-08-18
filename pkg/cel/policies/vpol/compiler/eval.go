@@ -5,6 +5,7 @@ import (
 
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/cel/trace"
 	"github.com/kyverno/sdk/extensions/cel/utils"
 	admissionv1 "k8s.io/api/admission/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -21,6 +22,7 @@ type EvaluationResult struct {
 	AuditAnnotations map[string]string
 	Exceptions       []*policiesv1beta1.PolicyException
 	PatchedResource  unstructured.Unstructured
+	Trace            *trace.DecisionTrace
 }
 
 type evaluationData struct {

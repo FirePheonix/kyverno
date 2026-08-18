@@ -11,6 +11,7 @@ import (
 	policiesv1beta1 "github.com/kyverno/api/api/policies.kyverno.io/v1beta1"
 	"github.com/kyverno/kyverno/pkg/cel/compiler"
 	"github.com/kyverno/kyverno/pkg/cel/libs"
+	"github.com/kyverno/kyverno/pkg/cel/trace"
 	"github.com/kyverno/sdk/extensions/cel/utils"
 	"go.uber.org/multierr"
 	admissionv1 "k8s.io/api/admission/v1"
@@ -25,8 +26,16 @@ type Policy struct {
 	failurePolicy    admissionregistrationv1.FailurePolicyType
 	matchConstraints *admissionregistrationv1.MatchResources
 	matchConditions  []cel.Program
+	// matchExpressions holds the source text for each matchConditions entry,
+	// parallel by index. Non-nil only when compiled with OptTrackState.
+	matchExpressions []string
 	variables        map[string]cel.Program
-	validations      []compiler.Validation
+	// variableExpressions holds the source text for each variable, keyed by name.
+	variableExpressions map[string]string
+	validations         []compiler.Validation
+	// traceValidations holds validations compiled with OptTrackState.
+	// Non-nil only when the Policy was built via CompileWithTrace.
+	traceValidations []compiler.ValidationWithAST
 	auditAnnotations map[string]cel.Program
 	exceptions       []compiler.Exception
 }
@@ -88,12 +97,18 @@ func (p *Policy) evaluateWithData(
 		compiler.OldObjectKey:       data.OldObject,
 		compiler.RequestKey:         data.Request,
 	}
+
+	var dt *trace.DecisionTrace
+	if trace.TraceEnabled(ctx) {
+		dt = &trace.DecisionTrace{}
+	}
+
 	// check if the resource matches an exception
 	if len(p.exceptions) > 0 {
 		matchedExceptions := make([]*policiesv1beta1.PolicyException, 0)
 		fullExemptionFound := false
 		for _, polex := range p.exceptions {
-			match, err := p.match(ctx, dataNew, polex.MatchConditions)
+			match, err := p.match(ctx, dataNew, polex.MatchConditions, nil)
 			if err != nil {
 				if fullExemptionFound {
 					// exception already granted; a broken later exception must not negate it
@@ -113,25 +128,62 @@ func (p *Policy) evaluateWithData(
 			}
 		}
 		if fullExemptionFound {
-			return &EvaluationResult{Exceptions: matchedExceptions}, nil
+			result := &EvaluationResult{Exceptions: matchedExceptions}
+			if dt != nil {
+				name := matchedExceptions[0].Name
+				ns := matchedExceptions[0].Namespace
+				dt.Exception = &trace.ExceptionTrace{Name: name, Namespace: ns}
+				result.Trace = dt
+			}
+			return result, nil
 		}
 	}
 	dataNew[compiler.ExceptionsKey] = libs.Exception{
 		AllowedImages: allowedImages,
 		AllowedValues: allowedValues,
 	}
-	match, err := p.match(ctx, dataNew, p.matchConditions)
+	match, err := p.match(ctx, dataNew, p.matchConditions, func(i int, expr string, val bool) {
+		if dt != nil {
+			dt.Match = append(dt.Match, trace.ExpressionTrace{
+				Expression: expr,
+				Value:      fmt.Sprintf("%v", val),
+			})
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
 	if !match {
+		if dt != nil {
+			dt.Scope = trace.ScopeTrace{Applied: false, Reason: "match conditions did not pass"}
+		}
 		return nil, nil
 	}
+	if dt != nil {
+		dt.Scope = trace.ScopeTrace{Applied: true, Reason: "match conditions passed"}
+	}
+
 	vars := lazy.NewMapValue(compiler.VariablesType)
 	dataNew[compiler.VariablesKey] = vars
 	for name, variable := range p.variables {
+		name, variable := name, variable
+		varExpr := ""
+		if p.variableExpressions != nil {
+			varExpr = p.variableExpressions[name]
+		}
 		vars.Append(name, func(*lazy.MapValue) ref.Val {
 			out, _, err := variable.ContextEval(ctx, dataNew)
+			if dt != nil {
+				valStr := "<error>"
+				if out != nil {
+					valStr = fmt.Sprintf("%v", out)
+				}
+				dt.Variables = append(dt.Variables, trace.VariableTrace{
+					Name:       name,
+					Expression: varExpr,
+					Value:      valStr,
+				})
+			}
 			if out != nil {
 				return out
 			}
@@ -141,6 +193,62 @@ func (p *Policy) evaluateWithData(
 			return nil
 		})
 	}
+
+	// use traceValidations when available (compiled with OptTrackState), else fall back
+	if dt != nil && len(p.traceValidations) > 0 {
+		for index, validation := range p.traceValidations {
+			out, _, err := validation.Program.ContextEval(ctx, dataNew)
+			if err != nil {
+				dt.Errors = append(dt.Errors, trace.EvalError{
+					Expression: validation.Expression,
+					Error:      err.Error(),
+				})
+				result := &EvaluationResult{Error: err, Index: index, Trace: dt}
+				return result, nil
+			}
+			outcome, convErr := utils.ConvertToNative[bool](out)
+			dt.Verdict = append(dt.Verdict, trace.ValidationTrace{
+				Expression: validation.Expression,
+				Result:     convErr == nil && outcome,
+			})
+			if convErr == nil && !outcome {
+				message := validation.Message
+				if validation.MessageExpression != nil {
+					if out, _, err := validation.MessageExpression.ContextEval(ctx, dataNew); err != nil {
+						message = fmt.Sprintf("failed to evaluate message expression: %s", err)
+					} else if msg, err := utils.ConvertToNative[string](out); err != nil {
+						message = fmt.Sprintf("failed to convert message expression to string: %s", err)
+					} else {
+						message = msg
+					}
+				}
+				if message == "" {
+					message = fmt.Sprintf("CEL expression validation failed at index %d", index)
+				}
+				dt.Verdict[len(dt.Verdict)-1].Message = message
+				auditAnnotations, err := p.evaluateAuditAnnotations(ctx, dataNew)
+				if err != nil {
+					return &EvaluationResult{Error: err, Index: index, Trace: dt}, nil
+				}
+				return &EvaluationResult{
+					Result:           outcome,
+					Message:          message,
+					Index:            index,
+					AuditAnnotations: auditAnnotations,
+					Trace:            dt,
+				}, nil
+			} else if convErr != nil {
+				result := &EvaluationResult{Error: convErr, Index: index, Trace: dt}
+				return result, nil
+			}
+		}
+		auditAnnotations, err := p.evaluateAuditAnnotations(ctx, dataNew)
+		if err != nil {
+			return nil, err
+		}
+		return &EvaluationResult{Result: true, AuditAnnotations: auditAnnotations, Trace: dt}, nil
+	}
+
 	for index, validation := range p.validations {
 		out, _, err := validation.Program.ContextEval(ctx, dataNew)
 		if err != nil {
@@ -202,9 +310,10 @@ func (p *Policy) match(
 	ctx context.Context,
 	data map[string]any,
 	matchConditions []cel.Program,
+	onCondition func(i int, expr string, val bool),
 ) (bool, error) {
 	var errs []error
-	for _, matchCondition := range matchConditions {
+	for i, matchCondition := range matchConditions {
 		// evaluate the condition
 		out, _, err := matchCondition.ContextEval(ctx, data)
 		// check error
@@ -218,6 +327,13 @@ func (p *Policy) match(
 		if err != nil {
 			errs = append(errs, err)
 			continue
+		}
+		expr := ""
+		if i < len(p.matchExpressions) {
+			expr = p.matchExpressions[i]
+		}
+		if onCondition != nil {
+			onCondition(i, expr, result)
 		}
 		// if condition is false, skip
 		if !result {
