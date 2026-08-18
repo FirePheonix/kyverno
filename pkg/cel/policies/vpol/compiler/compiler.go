@@ -46,6 +46,7 @@ type Exception struct {
 
 type Compiler interface {
 	Compile(policy policiesv1beta1.ValidatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList)
+	CompileWithTrace(policy policiesv1beta1.ValidatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList)
 }
 
 func NewCompiler() Compiler {
@@ -61,6 +62,14 @@ func (c *compilerImpl) Compile(policy policiesv1beta1.ValidatingPolicyLike, exce
 	default:
 		return c.compileForKubernetes(policy, exceptions)
 	}
+}
+
+// CompileWithTrace is like Compile but compiles every expression with
+// cel.OptTrackState so that evaluateWithData can populate a DecisionTrace
+// when trace.TraceEnabled(ctx) is set. Only use this for the CLI explain
+// path -- do not use in the admission hot path.
+func (c *compilerImpl) CompileWithTrace(policy policiesv1beta1.ValidatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
+	return c.compileForKubernetesWithTrace(policy, exceptions)
 }
 
 func (c *compilerImpl) compileForKubernetes(policy policiesv1beta1.ValidatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
@@ -205,6 +214,78 @@ func (c *compilerImpl) compileForJSON(policy policiesv1beta1.ValidatingPolicyLik
 		variables:       variables,
 		validations:     validations,
 		exceptions:      compiledExceptions,
+	}, nil
+}
+
+func (c *compilerImpl) compileForKubernetesWithTrace(policy policiesv1beta1.ValidatingPolicyLike, exceptions []*policiesv1beta1.PolicyException) (*Policy, field.ErrorList) {
+	var allErrs field.ErrorList
+	vpolEnvSet, variablesProvider, err := c.createBaseVpolEnv(libs.GetLibsCtx(), policy.GetNamespace())
+	if err != nil {
+		return nil, append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, err)))
+	}
+	env, err := vpolEnvSet.Env(environment.StoredExpressions)
+	if err != nil {
+		return nil, append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, err)))
+	}
+	path := field.NewPath("spec")
+	spec := policy.GetValidatingPolicySpec()
+	allErrs = append(allErrs, field.InternalError(nil, fmt.Errorf(compileError, "failed to compile policy")))
+
+	matchPrograms, matchExpressions, errs := compiler.CompileMatchConditionsWithTrace(path.Child("matchConditions"), env, spec.MatchConditions...)
+	if errs != nil {
+		return nil, append(allErrs, errs...)
+	}
+
+	variables, errs := compiler.CompileVariablesWithTrace(path.Child("variables"), env, variablesProvider, spec.Variables...)
+	if errs != nil {
+		return nil, append(allErrs, errs...)
+	}
+	varExpressions := make(map[string]string, len(spec.Variables))
+	for _, v := range spec.Variables {
+		varExpressions[v.Name] = v.Expression
+	}
+
+	traceValidations := make([]compiler.ValidationWithAST, 0, len(spec.Validations))
+	{
+		path := path.Child("validations")
+		for i, rule := range spec.Validations {
+			path := path.Index(i)
+			v, errs := compiler.CompileValidationWithTrace(path, env, rule)
+			if errs != nil {
+				return nil, append(allErrs, errs...)
+			}
+			traceValidations = append(traceValidations, v)
+		}
+	}
+
+	auditAnnotations, errs := compiler.CompileAuditAnnotations(path.Child("auditAnnotations"), env, spec.AuditAnnotations...)
+	if errs != nil {
+		return nil, append(allErrs, errs...)
+	}
+
+	compiledExceptions := make([]compiler.Exception, 0, len(exceptions))
+	for _, polex := range exceptions {
+		polexMatchConditions, errs := compiler.CompileMatchConditions(field.NewPath("spec").Child("matchConditions"), env, polex.Spec.MatchConditions...)
+		if errs != nil {
+			return nil, append(allErrs, errs...)
+		}
+		compiledExceptions = append(compiledExceptions, compiler.Exception{
+			Exception:       polex,
+			MatchConditions: polexMatchConditions,
+		})
+	}
+
+	return &Policy{
+		mode:                policieskyvernoio.EvaluationModeKubernetes,
+		failurePolicy:       policy.GetFailurePolicy(toggle.FromContext(context.TODO()).ForceFailurePolicyIgnore()),
+		matchConstraints:    spec.MatchConstraints,
+		matchConditions:     matchPrograms,
+		matchExpressions:    matchExpressions,
+		variables:           variables,
+		variableExpressions: varExpressions,
+		traceValidations:    traceValidations,
+		auditAnnotations:    auditAnnotations,
+		exceptions:          compiledExceptions,
 	}, nil
 }
 
