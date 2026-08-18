@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: api-server
+  namespace: prod
+  labels:
+    team: platform
+    env: staging
+spec:
+  containers:
+    - name: api
+      image: myrepo/api:latest

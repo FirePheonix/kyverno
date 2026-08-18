@@ -9,9 +9,26 @@ spec:
         apiVersions: ["v1"]
         operations: ["CREATE", "UPDATE"]
         resources: ["pods"]
+  matchConditions:
+    - name: not-kube-system
+      expression: "object.metadata.namespace != 'kube-system'"
   variables:
     - name: hasTeam
       expression: "has(object.metadata.labels) && has(object.metadata.labels.team)"
+    - name: hasEnv
+      expression: "has(object.metadata.labels) && has(object.metadata.labels.env)"
+    - name: labelCount
+      expression: "has(object.metadata.labels) ? object.metadata.labels.size() : 0"
+    - name: firstContainer
+      expression: "object.spec.containers[0].name"
+    - name: imageName
+      expression: "object.spec.containers[0].image"
   validations:
     - expression: "variables.hasTeam == true"
       message: "every pod must carry a team label"
+    - expression: "variables.hasEnv == true"
+      message: "every pod must carry an env label (e.g. env: prod)"
+    - expression: "variables.labelCount >= 2"
+      message: "pod must have at least 2 labels"
+    - expression: "!object.spec.containers[0].image.contains(':latest')"
+      message: "image tag ':latest' is not allowed — pin to a specific version"

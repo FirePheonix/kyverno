@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: coredns
+  namespace: kube-system
+  labels:
+    team: infra
+    env: prod
+spec:
+  containers:
+    - name: coredns
+      image: coredns/coredns:1.11.1
